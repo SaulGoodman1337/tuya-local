@@ -26,7 +26,7 @@ jobs:
     if: github.repository == 'SaulGoodman1337/tuya-local'
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           ref: main
           fetch-depth: 0
@@ -58,6 +58,7 @@ jobs:
         if: steps.merge.outputs.conflict == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: |
           body="Automatic merge of make-all/tuya-local main failed with conflicts. Nothing was pushed.
 
@@ -79,6 +80,7 @@ jobs:
         if: steps.merge.outputs.conflict == 'false'
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: |
           head=$(git rev-parse HEAD)
           last=$(gh release list --limit 1 --json tagName --jq '.[0].tagName' || true)
