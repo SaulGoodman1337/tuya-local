@@ -1,0 +1,2 @@
+# Eigene Dateien des Forks (werden auf jede Upstream-Release gelegt)
+custom_components/tuya_local/devices/rqbj_prsurrlii4wdkz0v_gassensor.yaml

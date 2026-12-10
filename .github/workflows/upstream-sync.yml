@@ -1,8 +1,10 @@
 name: Upstream sync
 
-# Merges make-all/tuya-local main into this fork's main, keeps the fork's own
-# device configs, and publishes a release so HACS offers the update.
-# On a merge conflict nothing is pushed; an issue is opened and the run fails.
+# 1. main: merges make-all/tuya-local main (development state, for reference).
+# 2. stable: latest make-all release + this fork's own files (.github/fork-files.txt).
+#    Each new stable state is published as release <upstream-tag>.<n>, which HACS installs.
+# On a conflict nothing is overwritten or pushed: an issue (label upstream-conflict)
+# is opened or updated and the run fails.
 
 on:
   schedule:
@@ -12,6 +14,7 @@ on:
     branches: [main]
     paths:
       - "custom_components/**"
+      - ".github/fork-files.txt"
 
 permissions:
   contents: write
@@ -20,6 +23,10 @@ permissions:
 concurrency:
   group: upstream-sync
   cancel-in-progress: false
+
+env:
+  GH_TOKEN: ${{ github.token }}
+  GH_REPO: ${{ github.repository }}
 
 jobs:
   sync:
@@ -31,64 +38,88 @@ jobs:
           ref: main
           fetch-depth: 0
 
-      - name: Merge upstream main
-        id: merge
+      - name: Prepare
         run: |
           git config user.name "SaulGoodman1337"
           git config user.email "4953452+SaulGoodman1337@users.noreply.github.com"
           git remote add upstream https://github.com/make-all/tuya-local.git
           git fetch --no-tags upstream main
-          before=$(git rev-parse HEAD)
+          git fetch upstream 'refs/tags/*:refs/tags/*'
+          : > conflicts.txt
+
+      - name: Merge upstream main into main
+        run: |
           if git merge --no-edit -m "Merge upstream make-all/tuya-local main" upstream/main; then
-            echo "conflict=false" >> "$GITHUB_OUTPUT"
-          else
-            git diff --name-only --diff-filter=U > conflicts.txt || true
-            git merge --abort
-            echo "conflict=true" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          if [ "$(git rev-parse HEAD)" != "$before" ]; then
             git push origin HEAD:main
-            echo "merged=true" >> "$GITHUB_OUTPUT"
           else
-            echo "merged=false" >> "$GITHUB_OUTPUT"
+            echo "main: merge of upstream/main" >> conflicts.txt
+            git diff --name-only --diff-filter=U | sed 's/^/  /' >> conflicts.txt || true
+            git merge --abort
           fi
+
+      - name: Build stable from latest upstream release
+        id: stable
+        run: |
+          tag=$(gh api repos/make-all/tuya-local/releases/latest --jq .tag_name)
+          echo "upstream release: $tag"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          mkdir -p /tmp/own
+          grep -v '^#' .github/fork-files.txt | grep -v '^$' > /tmp/own/list
+          while read -r f; do mkdir -p "/tmp/own/$(dirname "$f")"; cp "$f" "/tmp/own/$f"; done < /tmp/own/list
+          if git ls-remote --exit-code --heads origin stable >/dev/null; then
+            git fetch origin stable
+            git checkout -B stable origin/stable
+            if ! git merge --no-edit -m "Merge upstream release $tag" "refs/tags/$tag"; then
+              echo "stable: merge of upstream release $tag" >> conflicts.txt
+              git diff --name-only --diff-filter=U | sed 's/^/  /' >> conflicts.txt || true
+              git merge --abort
+              exit 0
+            fi
+          else
+            git checkout -B stable "refs/tags/$tag"
+          fi
+          while read -r f; do
+            if git cat-file -e "refs/tags/$tag:$f" 2>/dev/null && ! cmp -s <(git show "refs/tags/$tag:$f") "/tmp/own/$f"; then
+              echo "stable: upstream release $tag now contains its own $f (differs from ours)" >> conflicts.txt
+              continue
+            fi
+            mkdir -p "$(dirname "$f")"; cp "/tmp/own/$f" "$f"; git add "$f"
+          done < /tmp/own/list
+          git diff --cached --quiet || git commit -m "Add fork device configs on top of $tag"
+          git push origin stable
+
+      - name: Release
+        if: always() && steps.stable.outcome == 'success'
+        run: |
+          [ -s conflicts.txt ] && grep -q '^stable:' conflicts.txt && { echo "stable conflict, no release"; exit 0; }
+          git checkout -q stable
+          head=$(git rev-parse HEAD)
+          tag="${{ steps.stable.outputs.tag }}"
+          for t in $(gh release list --limit 100 --json tagName,isPrerelease --jq '.[]|select(.isPrerelease|not)|.tagName'); do
+            if [ "$(git rev-list -n 1 "refs/tags/$t" 2>/dev/null)" = "$head" ]; then
+              echo "release $t already points to $head"; exit 0
+            fi
+          done
+          n=1
+          while gh release view "$tag.$n" >/dev/null 2>&1; do n=$((n+1)); done
+          gh release create "$tag.$n" --target "$head" --title "$tag.$n" \
+            --notes "make-all/tuya-local release $tag plus this fork's own device configs (.github/fork-files.txt)."
 
       - name: Report conflict
-        if: steps.merge.outputs.conflict == 'true'
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
+        if: always()
         run: |
-          body="Automatic merge of make-all/tuya-local main failed with conflicts. Nothing was pushed.
+          [ -s conflicts.txt ] || exit 0
+          body="Upstream sync found conflicts. Nothing was overwritten.
 
-          Conflicting files:
           \`\`\`
           $(cat conflicts.txt)
           \`\`\`
           Run: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
-          existing=$(gh issue list --state open --label upstream-conflict --json number --jq '.[0].number' || true)
           gh label create upstream-conflict --color B60205 --force >/dev/null 2>&1 || true
+          existing=$(gh issue list --state open --label upstream-conflict --json number --jq '.[0].number')
           if [ -n "$existing" ]; then
             gh issue comment "$existing" --body "$body"
           else
             gh issue create --title "Upstream sync conflict" --label upstream-conflict --body "$body"
           fi
           exit 1
-
-      - name: Release
-        if: steps.merge.outputs.conflict == 'false'
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-        run: |
-          head=$(git rev-parse HEAD)
-          last=$(gh release list --limit 1 --json tagName --jq '.[0].tagName' || true)
-          if [ -n "$last" ] && [ "$(git rev-list -n 1 "refs/tags/$last" 2>/dev/null)" = "$head" ]; then
-            echo "Latest release $last already points to $head"
-            exit 0
-          fi
-          upstream_ver=$(python3 -c "import json;print(json.load(open('custom_components/tuya_local/manifest.json'))['version'])")
-          tag="$(date -u +%Y.%-m.%-d).$(date -u +%H%M)"
-          gh release create "$tag" --target "$head" --title "$tag (upstream $upstream_ver)" \
-            --notes "Fork of make-all/tuya-local at upstream version $upstream_ver plus own device configs."
