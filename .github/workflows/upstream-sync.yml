@@ -92,6 +92,11 @@ jobs:
         if: always() && steps.stable.outcome == 'success'
         run: |
           [ -s conflicts.txt ] && grep -q '^stable:' conflicts.txt && { echo "stable conflict, no release"; exit 0; }
+          # releases of the first sync version were date based (built from upstream main);
+          # keep them, but as pre-releases so HACS does not offer them
+          for t in $(gh release list --limit 100 --json tagName,isPrerelease --jq '.[]|select(.isPrerelease|not)|.tagName' | grep -E '^20[0-9]{2}\.[0-9]{1,2}\.[0-9]{1,2}\.[0-9]{4}$' || true); do
+            gh release edit "$t" --prerelease
+          done
           git checkout -q stable
           head=$(git rev-parse HEAD)
           tag="${{ steps.stable.outputs.tag }}"
